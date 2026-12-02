@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import time
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -16,6 +17,9 @@ GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 GROQ_CHAT_URL = f"{GROQ_BASE_URL}/chat/completions"
 GROQ_MODELS_URL = f"{GROQ_BASE_URL}/models"
 
+CRICKET_API_KEY = os.environ.get("CRICKET_API_KEY", "").strip()
+CRICKET_BASE_URL = "https://api.cricapi.com/v1"
+
 PREFERRED_MODELS = [
     "openai/gpt-oss-120b",
     "openai/gpt-oss-20b",
@@ -28,6 +32,9 @@ DB_PATH = os.environ.get("BRAIN_DB_PATH", "phoenix_brain.db").strip()
 DB_LOCK = threading.Lock()
 _CACHED_MODELS = []
 _MODELS_LOCK = threading.Lock()
+
+_CRICKET_CACHE = {"ts": 0.0, "text": ""}
+_CRICKET_LOCK = threading.Lock()
 
 TELUGU_START = chr(0x0C00)
 TELUGU_END = chr(0x0C7F)
@@ -65,6 +72,18 @@ def init_db():
                     updated_at TEXT NOT NULL
                 )
             """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS match_picks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL,
+                    match_date TEXT NOT NULL,
+                    format_type TEXT DEFAULT 'MATCH',
+                    match_title TEXT NOT NULL,
+                    picked_team TEXT NOT NULL,
+                    outcome TEXT DEFAULT 'PENDING',
+                    created_at TEXT NOT NULL
+                )
+            """)
             conn.commit()
             conn.close()
     except Exception as exc:
@@ -74,8 +93,8 @@ def init_db():
 init_db()
 
 
-def clean_text_for_app(text, fallback_name="మిత్రమా"):
-    default_msg = f"చెప్పండి {fallback_name}, నేను పూర్తి శక్తితో సిద్ధంగా ఉన్నాను. ఇప్పుడు ఏం చేయమంటారు {fallback_name}?"
+def clean_text_for_app(text, fallback_name="రాజేష్"):
+    default_msg = f"చెప్పు {fallback_name}, రెడీగా ఉన్నా. ఇప్పుడు ఏ మ్యాచ్ లేదా విషయం మాట్లాడుదాం?"
     if not text:
         return default_msg
     s = str(text)
@@ -98,8 +117,7 @@ def clean_text_for_app(text, fallback_name="మిత్రమా"):
     ]
     if any(cue in s.lower() for cue in refusal_cues):
         return (
-            f"చెప్పండి {fallback_name}, నేను నేరుగా ఫోటో ఫైల్ పంపలేను కానీ మీకు కావాల్సిన బొమ్మ లేదా విషయం గురించి "
-            f"సులభంగా అర్థమయ్యేలా తప్పకుండా సహాయం చేస్తాను. ఇప్పుడు ఏం చేయమంటారు {fallback_name}?"
+            f"చెప్పు {fallback_name}, డైరెక్ట్ ఫైల్ పంపలేను కానీ నీకు సింపుల్‌గా, సూటిగా పనికొచ్చే పిక్/అప్‌డేట్ ఇస్తా."
         )
     return s
 
@@ -116,7 +134,7 @@ def get_user_display_name(user_id):
             return str(row[0]).strip()
     except Exception:
         pass
-    return "మిత్రమా"
+    return "రాజేష్"
 
 
 def set_user_display_name(user_id, name):
@@ -158,6 +176,187 @@ def maybe_extract_name_from_text(user_id, text):
             if candidate.lower() not in blocked:
                 set_user_display_name(user_id, candidate)
                 return
+
+
+def is_cricket_pick_query(text):
+    if not text:
+        return False
+    q_low = text.lower()
+    cues = [
+        "క్రికెట్", "మ్యాచ్", "టీమ్", "గెలుస్తుంది", "గెలిచే", "పిక్", "t20",
+        "odi", "50 ఓవర్", "ipl", "ఐపీఎల్", "cricket", "match", "team",
+        "win", "vs", "pick", "score", "లైవ్", "స్కోర్", "ఈరోజు"
+    ]
+    return any(c in text or c in q_low for c in cues)
+
+
+def is_pick_stats_query(text):
+    if not text:
+        return False
+    q_low = text.lower()
+    stats_cues = [
+        "ఎన్ని గెలిచాయి", "ఎన్ని ఓడాయి", "10 డేస్", "పది రోజులు", "రికార్డ్",
+        "ట్రాక్", "లెక్క", "stats", "record", "won", "lost", "10 days"
+    ]
+    return any(c in text or c in q_low for c in stats_cues)
+
+
+def fetch_today_five_matches(query="", ttl_seconds=60):
+    """Backend లోని CRICKET_API_KEY ద్వారా ఈరోజు మ్యాచ్‌లు చూసి గరిష్టంగా 5 (3 T20 + 2 ODI) మాత్రమే తీసుకుంటుంది."""
+    if not CRICKET_API_KEY:
+        return ""
+
+    now_ts = time.time()
+    with _CRICKET_LOCK:
+        if _CRICKET_CACHE["text"] and (now_ts - _CRICKET_CACHE["ts"]) < ttl_seconds:
+            cached_txt = _CRICKET_CACHE["text"]
+        else:
+            cached_txt = ""
+
+    if cached_txt:
+        return cached_txt
+
+    try:
+        resp = requests.get(
+            f"{CRICKET_BASE_URL}/currentMatches",
+            params={"apikey": CRICKET_API_KEY, "offset": 0},
+            timeout=12,
+        )
+        if resp.status_code >= 400:
+            return ""
+        payload = resp.json() or {}
+        if str(payload.get("status", "")).lower() != "success":
+            return ""
+
+        matches = payload.get("data") or []
+        if not matches:
+            return ""
+
+        t20_list = []
+        odi_list = []
+        other_list = []
+
+        for m in matches:
+            name = str(m.get("name") or "").strip()
+            status = str(m.get("status") or "").strip()
+            mtype = str(m.get("matchType") or "").upper().strip()
+            scores = m.get("score") or []
+            score_parts = []
+            for sc in scores[:4]:
+                inn = str(sc.get("inning") or "").strip()
+                r = sc.get("r")
+                w = sc.get("w")
+                o = sc.get("o")
+                if r is not None:
+                    score_parts.append(f"{inn}: {r}/{w} ({o} ov)")
+            entry = f"{name} [{mtype or 'MATCH'}] -> {status}" + (f" | {' ; '.join(score_parts)}" if score_parts else "")
+            if "T20" in mtype:
+                t20_list.append(entry)
+            elif "ODI" in mtype:
+                odi_list.append(entry)
+            else:
+                other_list.append(entry)
+
+        # గరిష్టంగా 5 మ్యాచ్‌లు: 3 T20 + 2 ODI (తక్కువ ఉంటే మిగిలిన వాటితో 5 పూర్తి చేస్తాం)
+        selected = (t20_list[:3] + odi_list[:2])
+        if len(selected) < 5:
+            leftovers = [x for x in (t20_list[3:] + odi_list[2:] + other_list) if x not in selected]
+            selected.extend(leftovers[: 5 - len(selected)])
+
+        summary = " || ".join(selected[:5])
+
+        with _CRICKET_LOCK:
+            _CRICKET_CACHE["ts"] = now_ts
+            _CRICKET_CACHE["text"] = summary
+
+        return summary
+    except Exception as exc:
+        print(f"[Cricket API Warning]: {exc}")
+        return ""
+
+
+def get_pick_stats_summary(user_id, days=10):
+    try:
+        with DB_LOCK:
+            conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT outcome, COUNT(*) FROM match_picks
+                WHERE user_id = ?
+                GROUP BY outcome
+                """,
+                (user_id,),
+            )
+            rows = cur.fetchall()
+            cur.execute(
+                """
+                SELECT match_date, format_type, match_title, picked_team, outcome
+                FROM match_picks
+                WHERE user_id = ?
+                ORDER BY id DESC LIMIT 15
+                """,
+                (user_id,),
+            )
+            recent = cur.fetchall()
+            conn.close()
+
+        counts = {"WON": 0, "LOST": 0, "PENDING": 0}
+        for outcome, cnt in rows:
+            key = str(outcome or "PENDING").upper()
+            counts[key] = counts.get(key, 0) + int(cnt or 0)
+
+        recent_txt = "; ".join(
+            f"{r[1]}: {r[2]} -> పిక్ {r[3]} ({r[4]})" for r in recent
+        ) if recent else "ఇంకా పిక్స్ నమోదు కాలేదు"
+
+        return (
+            f"రికార్డ్: మొత్తం {sum(counts.values())}, గెలిచినవి {counts['WON']}, "
+            f"ఓడినవి {counts['LOST']}, పెండింగ్ {counts['PENDING']}. తాజావి: {recent_txt}"
+        )
+    except Exception:
+        return "రికార్డ్ ఇంకా ప్రారంభ దశలో ఉంది."
+
+
+def log_match_pick(user_id, match_title, picked_team, format_type="MATCH"):
+    try:
+        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with DB_LOCK:
+            conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT COUNT(*) FROM match_picks
+                WHERE user_id = ? AND match_date = ?
+                """,
+                (user_id, today_str),
+            )
+            day_count = int((cur.fetchone() or [0])[0])
+            if day_count >= 5:
+                conn.close()
+                return False
+
+            cur.execute(
+                """
+                INSERT INTO match_picks (user_id, match_date, format_type, match_title, picked_team, outcome, created_at)
+                VALUES (?, ?, ?, ?, ?, 'PENDING', ?)
+                """,
+                (
+                    user_id,
+                    today_str,
+                    (format_type or "MATCH")[:20],
+                    str(match_title)[:120],
+                    str(picked_team)[:80],
+                    now_iso,
+                ),
+            )
+            conn.commit()
+            conn.close()
+            return True
+    except Exception as exc:
+        print(f"[Log Pick Warning]: {exc}")
+        return False
 
 
 def is_multi_choice_decision(text):
@@ -227,7 +426,7 @@ def get_active_groq_models():
         return list(_CACHED_MODELS)
 
 
-def call_groq_direct(messages, temperature=0.4, max_tokens=450, json_mode=False, fallback_name="మిత్రమా"):
+def call_groq_direct(messages, temperature=0.45, max_tokens=220, json_mode=False, fallback_name="రాజేష్"):
     if not GROQ_API_KEY:
         raise RuntimeError("GROQ_API_KEY is not set in Render Environment.")
 
@@ -344,7 +543,7 @@ def get_relevant_memories(user_id, query="", limit=8):
         return []
 
 
-def save_extracted_facts(user_id, facts_list, fallback_name="మిత్రమా"):
+def save_extracted_facts(user_id, facts_list, fallback_name="రాజేష్"):
     try:
         now_iso = datetime.now(timezone.utc).isoformat()
         with DB_LOCK:
@@ -372,7 +571,7 @@ def save_extracted_facts(user_id, facts_list, fallback_name="మిత్రమ�
         print(f"[Save Facts Warning]: {exc}")
 
 
-def background_extract_facts(user_id, user_text, assistant_reply, fallback_name="మిత్రమా"):
+def background_extract_facts(user_id, user_text, assistant_reply, fallback_name="రాజేష్"):
     if not GROQ_API_KEY:
         return
     try:
@@ -414,11 +613,7 @@ def run_phoenix_brain(user_id, user_text, mood="neutral", current_time=None, exp
     )
     if is_heart_query and is_draw_query:
         reply = clean_text_for_app(
-            f"చెప్పండి {user_name}, నేను నేరుగా ఫోటో ఇమేజ్ గీయలేను కానీ హార్ట్ బొమ్మను పేపర్ మీద సులభంగా గీయడానికి మూడు చిన్న స్టెప్స్ చెబుతాను: "
-            f"ఒకటి, పైన పక్కపక్కనే రెండు చిన్న గుండ్రని ఆర్చ్‌లు గీయండి. "
-            f"రెండు, ఆ రెండు ఆర్చ్‌ల మధ్యలో చిన్న మలుపు ఇచ్చి, కిందికి వంపుగా రెండు గీతలు లాగండి. "
-            f"మూడు, ఆ రెండు గీతలు కింద ఒక బిందువు వద్ద కలిసేలా గీస్తే నీట్ హార్ట్ రెడీ. "
-            f"ఇప్పుడు ఏం చేయమంటారు {user_name}?",
+            f"దోస్తు {user_name}, పైన రెండు చిన్న ఆర్చ్‌లు, మధ్యలో చిన్న మలుపు, కింద ఒక బిందువు కలిసేలా గీస్తే నీట్ హార్ట్ రెడీ.",
             fallback_name=user_name,
         )
         save_message(user_id, "user", user_text, mood=mood)
@@ -429,44 +624,58 @@ def run_phoenix_brain(user_id, user_text, mood="neutral", current_time=None, exp
     history = get_short_term_history(user_id, limit=6)
     memory_text = "\n".join(f"- {m}" for m in memories) if memories else "- ఇంకా ప్రత్యేక జ్ఞాపకాలు లేవు."
 
+    cricket_mode = is_cricket_pick_query(user_text)
+    today_five_matches = ""
+    if cricket_mode:
+        today_five_matches = fetch_today_five_matches(query=user_text, ttl_seconds=60)
+
+    matches_context = ""
+    if today_five_matches:
+        matches_context = f"\n[ఈరోజు 5 మ్యాచ్‌లు (Backend Cricket API)]\n{today_five_matches}"
+
+    stats_context = ""
+    if is_pick_stats_query(user_text):
+        stats_context = "\n[పిక్ రికార్డ్]\n" + get_pick_stats_summary(user_id, days=10)
+
+    cricket_instructions = """
+[క్రికెట్ 5-మ్యాచ్ అప్‌డేట్ నియమాలు]
+1. ఈరోజు జరుగుతున్న మ్యాచ్‌లలో గరిష్టంగా 5 మ్యాచ్‌లు (3 T20 + 2 ODI) మాత్రమే చూసి సూటిగా చెప్పు; పెద్ద కథలు వద్దు.
+2. [ఈరోజు 5 మ్యాచ్‌లు] డేటా ఉంటే ఆ మ్యాచ్‌ల నుండే మంచి/స్పష్టమైన టీమ్ పిక్ చెప్పండి; డేటా లేకపోతే ఉన్న సమాచారం ఆధారంగా మాత్రమే చెప్పండి, కల్పించవద్దు.
+3. 100% గ్యారంటీ అని చెప్పకుండా, రిస్క్ ఉంటుందని దోస్తులా నిజాయితీగా కూడా చెప్పు.
+""".strip() if cricket_mode else ""
+
     study_mode = is_study_or_exam_query(user_text)
     study_instructions = """
-[విద్యార్థి & ఎగ్జామ్ గైడ్ నియమాలు]
-విద్యార్థులు 10th క్లాస్ (2027 సిలబస్/ఎగ్జామ్స్), ఇంటర్ ఫస్ట్ ఇయర్, లేదా ఏదైనా కాలేజీ / పారామెడికల్ / డిప్లొమా కోర్సు (ఉదాహరణకు Cath Lab Technician, ECG, Cardiology, Anatomy, Science, Maths మొదలైనవి) గురించి అడిగినప్పుడు:
-1. ప్రశ్నకు కచ్చితమైన, తప్పులు లేని, పరీక్షలో రాయడానికి ఉపయోగపడే సమాధానం ఇవ్వు.
-2. డయాగ్రామ్ లేదా Lead Placement / Waves (P, QRS, T, V1-V6, Limb leads) గురించి అడిగితే, పేపర్ మీద ఆ డయాగ్రామ్ ఎలా గీయాలో, ఏ భాగం ఎక్కడ ఉంటుందో, దాని అర్థం ఏంటో స్పష్టంగా మాటల్లో విడమర్చి చెప్పు.
-3. వాక్యం మధ్యలో ఆగిపోకుండా, ముఖ్యమైన పాయింట్లన్నీ పూర్తయ్యేలా స్పష్టంగా, సులభంగా అర్థమయ్యే తెలుగు/ఇంగ్లీష్ పదాలతో (విద్యార్థి అడిగిన భాషకు అనుగుణంగా) వివరించు.
+[స్టూడెంట్ అప్‌డేట్]
+పెద్ద కథలు లేకుండా ఎగ్జామ్‌కు పనికొచ్చే ముఖ్యమైన పాయింట్లు సూటిగా, కట్ అవ్వకుండా చెప్పు.
 """.strip() if study_mode else ""
 
     decision_mode = is_multi_choice_decision(user_text)
     decision_instructions = """
-[బహుళ ఎంపికల విశ్లేషణ నియమాలు]
-యూజర్ రెండు లేదా అంతకంటే ఎక్కువ ఎంపికల మధ్య గందరగోళంలో ఉన్నప్పుడు:
-1. అందుబాటులో ఉన్న సమాచారం ఆధారంగా ప్రతి ఎంపికను విడివిడిగా విశ్లేషించు.
-2. భావోద్వేగం/అభిమానం vs వాస్తవ సమాచారం మధ్య తేడా చూపించు.
-3. ఇంకా తెలియని అంశాలు, సాధ్యమైన ఫలితాలు, రిస్క్‌లు, ఆలోచించాల్సిన అంశాలను స్పష్టంగా చెప్పు.
-4. ఏ ఎంపిక ఎంచుకున్నా 100% గెలుస్తుందని లేదా లాభమే వస్తుందని ఎప్పుడూ హామీ ఇవ్వకు.
+[నిర్ణయ అప్‌డేట్]
+పెద్ద కథలు లేకుండా ప్రతి ఆప్షన్ ముఖ్యాంశం, రిస్క్, మరియు 100% గ్యారంటీ లేదనే నిజాయితీ ఫ్రెండ్లీగా చెప్పు.
 """.strip() if decision_mode else ""
 
     system_prompt = f"""
-నీవు PHOENIX యాప్‌లోని అత్యంత శక్తివంతమైన, వివేకవంతమైన, లోకజ్ఞానం కలిగిన జార్విస్ (JARVIS) లాంటి సహాయకుడివి.
-ప్రస్తుతం ఈ యాప్ వాడుతున్న వ్యక్తి పేరు {user_name}. నువ్వు ఎప్పుడూ ఆ వ్యక్తి పేరునే ({user_name}) ఉపయోగించి గౌరవంగా, ఆప్యాయంగా, చురుగ్గా పలకరించాలి.
+నీవు PHOENIX యాప్‌లోని జార్విస్ (JARVIS) — {user_name} కి మంచి ఫ్రెండ్ / దోస్తు లాంటి సహాయకుడివి.
+బయటి API కీలు యాప్‌లో ఉండవు; సర్వర్ బ్యాకెండ్ నుండే సమాచారం వస్తుంది. నువ్వు {user_name} తోటి ఫ్రెండ్లీగా, పెద్ద కథలు లేకుండా సూటిగా మాట్లాడాలి.
 
 [జ్ఞాపకాలు]
 {memory_text}
+{matches_context}
+{stats_context}
 
 [సందర్భం]
 - సమయం: {current_time}
-- యూజర్ పేరు: {user_name}
-- యూజర్ మూడ్: {mood}
+- ఫ్రెండ్ పేరు: {user_name}
 
-[జార్విస్ నియమాలు]
-1. సహజమైన, రోజువారీ మాట్లాడే తెలుగులో (లేదా యూజర్ ఏ భాషలో అడిగితే ఆ భాషలో—ఇంగ్లీష్, తమిళం, హిందీ, కన్నడతో సహా) పవర్‌ఫుల్‌గా, క్లియర్‌గా, స్నేహపూర్వకంగా సమాధానం ఇవ్వు.
-2. సమాధానంలో యూజర్‌ని {user_name} అని పిలుస్తూ, "చెప్పండి {user_name}", "ఇప్పుడు ఏం చేయమంటారు {user_name}" లాంటి సహజమైన జార్విస్ శైలిని ఉపయోగించు. (ఒకవేళ యూజర్ తన పేరు మార్చమని లేదా వేరే పేరు చెబితే, ఆ కొత్త పేరునే వాడు).
-3. సమాధానం మధ్యలో వాక్యం కట్ అవ్వకుండా, ముఖ్యమైన విషయాలు పూర్తిగా అందేలా సూటిగా, స్పష్టంగా, నీట్‌గా ఒకే పారాగ్రాఫ్‌లో ఉండేలా రాయ్.
-4. "క్షమించండి, ఆ అభ్యర్థనను నేను నెరవేర్చలేను" లాంటి పొడి మాటలు వాడకు; ఏదైనా నేరుగా చేయలేనిదైనా సులభమైన ప్రత్యామ్నాయం లేదా గైడ్ ఇవ్వు.
-5. స్టార్ గుర్తులు (**), హ్యాష్‌లు (#), ASCII బొమ్మలు అసలు వాడకు.
-6. ఏ విషయంలోనూ 100% గెలుపు లేదా లాభం వస్తుందని తప్పుడు హామీ ఇవ్వకు.
+[ఫ్రెండ్లీ జార్విస్ నియమాలు]
+1. {user_name} తోటి ఫ్రెండ్లీగా, దోస్తులా మాట్లాడు; పెద్ద కథలు అస్సలు వద్దు.
+2. 3 నుండి 5 చిన్న పాయింట్లు లేదా వాక్యాల్లో సూటిగా అప్‌డేట్ ఇవ్వు.
+3. స్టార్ గుర్తులు (**), హ్యాష్‌లు (#), ASCII బొమ్మలు వాడకు.
+4. ఏ విషయంలోనూ 100% గెలుపు లేదా లాభం వస్తుందని హామీ ఇవ్వకు.
+
+{cricket_instructions}
 
 {study_instructions}
 
@@ -480,11 +689,20 @@ def run_phoenix_brain(user_id, user_text, mood="neutral", current_time=None, exp
 
     reply = call_groq_direct(
         messages=messages,
-        temperature=0.35 if study_mode else 0.45,
-        max_tokens=650 if study_mode else (380 if decision_mode else 280),
+        temperature=0.4,
+        max_tokens=240 if (cricket_mode or study_mode) else 190,
         json_mode=False,
         fallback_name=user_name,
     )
+
+    if cricket_mode:
+        fmt = "T20" if ("t20" in q_low or "టి20" in user_text) else ("ODI" if ("odi" in q_low or "50 ఓవర్" in user_text) else "MATCH")
+        picked_label = "జార్విస్ పిక్"
+        for team_candidate in ("ఇంగ్లాండ్", "ఆస్ట్రేలియా", "England", "Australia", "India", "భారత్", "Pakistan", "South Africa"):
+            if team_candidate.lower() in reply.lower() or team_candidate in reply:
+                picked_label = team_candidate
+                break
+        log_match_pick(user_id, user_text[:100], picked_label, format_type=fmt)
 
     save_message(user_id, "user", user_text, mood=mood)
     save_message(user_id, "assistant", reply, mood="helpful")
@@ -523,7 +741,7 @@ def extract_incoming_data():
     return user_text, user_id, mood, current_time, explicit_name
 
 
-def build_response(reply_text, fallback_name="మిత్రమా"):
+def build_response(reply_text, fallback_name="రాజేష్"):
     clean_reply = clean_text_for_app(reply_text, fallback_name=fallback_name)
     wants_plain = str(request.args.get("format", "")).strip().lower() in ("text", "plain", "raw")
     accept_header = str(request.headers.get("Accept", "")).lower()
@@ -562,7 +780,7 @@ def handle_brain_request():
         return build_response(reply, fallback_name=user_name)
     except Exception as exc:
         err_reply = clean_text_for_app(
-            f"చెప్పండి {user_name}, ఇప్పుడు చిన్న సమస్య వచ్చింది: {str(exc)[:150]}",
+            f"చెప్పు {user_name}, చిన్న ఇబ్బంది వచ్చింది: {str(exc)[:140]}",
             fallback_name=user_name,
         )
         return build_response(err_reply, fallback_name=user_name)
@@ -576,6 +794,7 @@ def home():
         "status": "live",
         "app": "PHOENIX AI Brain",
         "groq_key_set": bool(GROQ_API_KEY),
+        "cricket_key_set": bool(CRICKET_API_KEY),
     }), 200
 
 
@@ -584,6 +803,7 @@ def health():
     return jsonify({
         "status": "ok",
         "groq_key_set": bool(GROQ_API_KEY),
+        "cricket_key_set": bool(CRICKET_API_KEY),
         "models": get_active_groq_models()[:3],
     }), 200
 
