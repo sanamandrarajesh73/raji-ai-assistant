@@ -23,13 +23,15 @@ CRICKET_BASE_URL = "https://api.cricapi.com/v1"
 PREFERRED_MODELS = [
     "llama-3.3-70b-versatile",
     "llama-3.1-8b-instant",
-    "meta-llama/llama-4-scout-17b-16e-instruct",
-    "meta-llama/llama-4-maverick-17b-128e-instruct",
+    "gemma2-9b-it",
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
 ]
 
 BLOCKED_MODEL_PARTS = (
     "whisper", "tts", "playai", "orpheus", "audio", "speech",
     "guard", "safeguard", "embed", "moderation", "qwen3.8",
+    "llama-4", "vision", "maverick", "scout", "prompt-guard",
 )
 
 SVG_KEYWORDS = (
@@ -374,7 +376,8 @@ def get_active_groq_models():
     with _MODELS_LOCK:
         if _CACHED_MODELS:
             return list(_CACHED_MODELS)
-        discovered = set()
+
+        discovered = []
         try:
             headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
             resp = requests.get(GROQ_MODELS_URL, headers=headers, timeout=15)
@@ -382,14 +385,21 @@ def get_active_groq_models():
                 for item in (resp.json() or {}).get("data") or []:
                     mid = str(item.get("id", "")).strip()
                     if mid and not is_blocked_model(mid):
-                        discovered.add(mid)
+                        discovered.append(mid)
         except Exception as exc:
             print(f"[Models Discovery Warning]: {exc}")
 
-        ordered = [m for m in PREFERRED_MODELS if not discovered or m in discovered]
+        ordered = []
+        for m in PREFERRED_MODELS:
+            if m in discovered and m not in ordered:
+                ordered.append(m)
+        for m in discovered:
+            if m not in ordered:
+                ordered.append(m)
         if not ordered:
-            ordered = list(PREFERRED_MODELS)
-        _CACHED_MODELS = ordered
+            ordered = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
+
+        _CACHED_MODELS = ordered[:6]
         return list(_CACHED_MODELS)
 
 
