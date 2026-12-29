@@ -399,36 +399,44 @@ def call_groq_direct(messages, temperature=0.25, max_tokens=500, json_mode=False
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
     models = get_active_groq_models()
     errors = []
+
     for model in models:
-        payload = {
-            "model": model,
-            "messages": messages,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-        }
-        if json_mode:
-            payload["response_format"] = {"type": "json_object"}
-        try:
-            resp = requests.post(GROQ_CHAT_URL, headers=headers, json=payload, timeout=30)
-            if resp.status_code < 400:
-                choices = (resp.json() or {}).get("choices") or []
-                if choices:
-                    content = (choices[0].get("message", {}).get("content") or "").strip()
-                    if content:
-                        if json_mode:
-                            return content
-                        cleaned = clean_text_for_app(content, fallback_name=fallback_name)
-                        if not has_repetitive_garbage(cleaned):
-                            return cleaned
-            else:
-                err_txt = resp.text[:140]
-                errors.append(f"{model}: HTTP {resp.status_code}")
-                if resp.status_code in (400, 404, 429):
-                    global _CACHED_MODELS
-                    with _MODELS_LOCK:
-                        _CACHED_MODELS = [m for m in _CACHED_MODELS if m != model]
-        except Exception as exc:
-            errors.append(f"{model}: {str(exc)[:100]}")
+        modes = [True, False] if json_mode else [False]
+        for use_json in modes:
+            payload = {
+                "model": model,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            }
+            if use_json:
+                payload["response_format"] = {"type": "json_object"}
+            try:
+                resp = requests.post(GROQ_CHAT_URL, headers=headers, json=payload, timeout=30)
+                if resp.status_code < 400:
+                    choices = (resp.json() or {}).get("choices") or []
+                    if choices:
+                        content = (choices[0].get("message", {}).get("content") or "").strip()
+                        if content:
+                            if use_json:
+                                return content
+                            cleaned = clean_text_for_app(content, fallback_name=fallback_name)
+                            if not has_repetitive_garbage(cleaned):
+                                return cleaned
+                else:
+                    err_txt = resp.text[:140]
+                    errors.append(f"{model}: HTTP {resp.status_code} - {err_txt}")
+                    if resp.status_code == 400 and use_json:
+                        continue
+                    if resp.status_code in (401, 404, 429):
+                        global _CACHED_MODELS
+                        with _MODELS_LOCK:
+                            _CACHED_MODELS = [m for m in _CACHED_MODELS if m != model]
+                    break
+            except Exception as exc:
+                errors.append(f"{model}: {str(exc)[:100]}")
+                break
+
     raise RuntimeError(" | ".join(errors[-2:]) if errors else "Groq API failed.")
 
 
@@ -613,14 +621,10 @@ def handle_brain_request():
         ).start()
 
         return jsonify({"data": reply_text, "svg": svg_code}), 200
-    except Exception:
-        fallback_text = (
-            f"{display_name}, ఫ్లోచార్ట్ సిద్ధంగా ఉంది."
-            if wants_svg
-            else f"చెప్పు {display_name}, ఇప్పుడు సర్వర్ బిజీగా ఉంది — ఒక్కసారి మళ్ళీ పంపి చూడు."
-        )
+    except Exception as exc:
+        err_msg = str(exc)[:180]
         fallback_svg = build_fallback_flowchart_svg(query) if wants_svg else ""
-        return jsonify({"data": fallback_text, "svg": fallback_svg}), 200
+        return jsonify({"data": f"Groq error: {err_msg}", "svg": fallback_svg}), 200
 
 
 @app.route("/", methods=["GET", "POST"])
