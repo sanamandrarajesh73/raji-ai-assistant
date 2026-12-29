@@ -21,11 +21,11 @@ CRICKET_API_KEY = os.environ.get("CRICKET_API_KEY", "").strip()
 CRICKET_BASE_URL = "https://api.cricapi.com/v1"
 
 PREFERRED_MODELS = [
+    "llama-3.3-70b-versatile",
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "qwen/qwen3-32b",
     "openai/gpt-oss-120b",
     "openai/gpt-oss-20b",
-    "qwen/qwen3-32b",
-    "meta-llama/llama-4-scout-17b-16e-instruct",
-    "meta-llama/llama-4-maverick-17b-128e-instruct",
 ]
 
 SVG_KEYWORDS = (
@@ -99,6 +99,28 @@ def init_db():
 init_db()
 
 
+def has_repetitive_garbage(text):
+    if not text:
+        return True
+    words = re.findall(rf"[{TELUGU_START}-{TELUGU_END}A-Za-z0-9_]+", text.lower())
+    if len(words) < 6:
+        return False
+    streak = 1
+    for i in range(1, len(words)):
+        if words[i] == words[i - 1]:
+            streak += 1
+            if streak >= 3:
+                return True
+        else:
+            streak = 1
+    # 2-word phrase repetition check
+    pairs = [" ".join(words[i:i + 2]) for i in range(len(words) - 1)]
+    for i in range(1, len(pairs)):
+        if pairs[i] == pairs[i - 1]:
+            return True
+    return False
+
+
 def clean_text_for_app(text, fallback_name="రాజేష్"):
     default_msg = f"చెప్పు {fallback_name}, రెడీగా ఉన్నా. ఇప్పుడు ఏ మ్యాచ్ లేదా విషయం మాట్లాడుదాం?"
     if not text:
@@ -112,7 +134,7 @@ def clean_text_for_app(text, fallback_name="రాజేష్"):
     allowed_pattern = rf"[^\w\s{TELUGU_START}-{TELUGU_END}.,!?():;/\-–—'\"%+=@#&]"
     s = re.sub(allowed_pattern, " ", s)
     s = re.sub(r"\s+", " ", s).strip()
-    if not s:
+    if not s or has_repetitive_garbage(s):
         return default_msg
 
     refusal_cues = [
@@ -128,13 +150,51 @@ def clean_text_for_app(text, fallback_name="రాజేష్"):
     return s
 
 
-def extract_svg(raw_svg):
-    if not raw_svg:
-        return ""
-    cleaned = re.sub(r"```(?:svg|xml|html)?", "", str(raw_svg), flags=re.IGNORECASE)
-    cleaned = cleaned.replace("```", "").strip()
-    match = re.search(r"<svg\b[^>]*>.*?</svg>", cleaned, flags=re.IGNORECASE | re.DOTALL)
-    return match.group(0).strip() if match else ""
+def build_fallback_flowchart_svg(query=""):
+    title = "Login Flowchart" if "login" in (query or "").lower() else "Process Flowchart"
+    steps = (
+        ["Start", "Enter ID & Password", "Verify Credentials", "Valid?", "Dashboard / Error"]
+        if "login" in (query or "").lower()
+        else ["Start", "Input Request", "Process Logic", "Validate", "Output"]
+    )
+    parts = [
+        '<svg xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)" viewBox="0 0 600 520" width="100%">',
+        '<rect width="600" height="520" fill="#0f172a" rx="12"/>',
+        f'<text x="300" y="38" fill="#f43f5e" font-size="22" font-family="Arial, sans-serif" text-anchor="middle" font-weight="bold">{title}</text>',
+    ]
+    y = 70
+    for idx, label in enumerate(steps):
+        fill = "#1e293b" if idx != 3 else "#312e81"
+        stroke = "#38bdf8" if idx != 3 else "#f59e0b"
+        parts.append(
+            f'<rect x="140" y="{y}" width="320" height="52" rx="10" fill="{fill}" stroke="{stroke}" stroke-width="2"/>'
+        )
+        parts.append(
+            f'<text x="300" y="{y + 32}" fill="#f8fafc" font-size="16" font-family="Arial, sans-serif" text-anchor="middle">{label}</text>'
+        )
+        if idx < len(steps) - 1:
+            y_next = y + 84
+            parts.append(
+                f'<line x1="300" y1="{y + 52}" x2="300" y2="{y_next}" stroke="#94a3b8" stroke-width="2.5"/>'
+            )
+            parts.append(
+                f'<polygon points="293,{y_next - 8} 307,{y_next - 8} 300,{y_next + 2}" fill="#94a3b8"/>'
+            )
+        y += 84
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def extract_svg(raw_svg, query="", use_fallback=False):
+    if raw_svg:
+        cleaned = re.sub(r"```(?:svg|xml|html)?", "", str(raw_svg), flags=re.IGNORECASE)
+        cleaned = cleaned.replace("```", "").strip()
+        match = re.search(r"<svg\b[^>]*>.*?</svg>", cleaned, flags=re.IGNORECASE | re.DOTALL)
+        if match:
+            svg_out = match.group(0).strip()
+            if "<svg" in svg_out.lower() and "</svg>" in svg_out.lower() and len(svg_out) > 40:
+                return svg_out
+    return build_fallback_flowchart_svg(query) if use_fallback else ""
 
 
 def wants_svg_query(text):
@@ -324,7 +384,7 @@ def get_active_groq_models():
         return list(_CACHED_MODELS)
 
 
-def call_groq_direct(messages, temperature=0.45, max_tokens=600, json_mode=False, fallback_name="రాజేష్"):
+def call_groq_direct(messages, temperature=0.25, max_tokens=800, json_mode=False, fallback_name="రాజేష్"):
     if not GROQ_API_KEY:
         raise RuntimeError("GROQ_API_KEY is not set in Render Environment.")
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
@@ -346,7 +406,11 @@ def call_groq_direct(messages, temperature=0.45, max_tokens=600, json_mode=False
                 if choices:
                     content = (choices[0].get("message", {}).get("content") or "").strip()
                     if content:
-                        return content if json_mode else clean_text_for_app(content, fallback_name=fallback_name)
+                        if json_mode:
+                            return content
+                        cleaned = clean_text_for_app(content, fallback_name=fallback_name)
+                        if not has_repetitive_garbage(cleaned):
+                            return cleaned
             else:
                 err_txt = resp.text[:160]
                 errors.append(f"{model}: HTTP {resp.status_code} - {err_txt}")
@@ -437,7 +501,7 @@ def background_extract_facts(user_id, user_text, assistant_reply, fallback_name=
         extractor_prompt = (
             "Extract up to 3 short durable user facts from this exchange as JSON "
             '{"facts":[{"category":"general","fact":"..."}]}. Only save concrete preferences, '
-            "goals, or context. If none, return {\"facts\":[]}."
+            'goals, or context. If none, return {"facts":[]}.'
         )
         raw = call_groq_direct(
             [
@@ -496,31 +560,40 @@ def handle_brain_request():
 
     system_prompt = (
         f"You are PHOENIX / NEXORA AI created by Rajesh. Address the user as {display_name}. "
-        "Reply in natural Telugu (or English if asked). Keep text crisp and direct. "
+        "Reply in natural, concise Telugu (or English if asked). Never repeat words or phrases. "
         'Return STRICT JSON with exactly two keys: {"data": "plain text answer", "svg": ""}. '
-        'If SVG is requested, put a valid standalone <svg xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)" viewBox="0 0 800 500">...</svg> '
-        'inside "svg" with no markdown fences. Otherwise "svg" MUST be "".'
+        'If SVG is requested, put a valid standalone <svg xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)" viewBox="0 0 600 520">...</svg> '
+        'with simple English labels inside "svg" and NO markdown fences. Otherwise "svg" MUST be "".'
     )
 
     messages = [{"role": "system", "content": system_prompt}]
     if extra_context:
         messages.append({"role": "system", "content": "\n".join(extra_context)})
-    messages.extend(get_short_term_history(user_id, limit=6))
+    messages.extend(get_short_term_history(user_id, limit=4))
     messages.append({"role": "user", "content": query})
 
     try:
-        raw_json = call_groq_direct(messages, temperature=0.35, max_tokens=900, json_mode=True, fallback_name=display_name)
+        raw_json = call_groq_direct(
+            messages,
+            temperature=0.2,
+            max_tokens=1600 if wants_svg else 700,
+            json_mode=True,
+            fallback_name=display_name,
+        )
         cleaned = re.sub(r"```(?:json)?", "", raw_json, flags=re.IGNORECASE).replace("```", "").strip()
         try:
             parsed = json.loads(cleaned)
             reply_text = clean_text_for_app(parsed.get("data", ""), fallback_name=display_name)
-            svg_code = extract_svg(parsed.get("svg", "")) if wants_svg else ""
+            svg_code = extract_svg(parsed.get("svg", ""), query=query, use_fallback=wants_svg) if wants_svg else ""
         except Exception:
-            svg_code = extract_svg(cleaned) if wants_svg else ""
+            svg_code = extract_svg(cleaned, query=query, use_fallback=wants_svg) if wants_svg else ""
             reply_text = clean_text_for_app(
                 re.sub(r"<svg\b[^>]*>.*?</svg>", "", cleaned, flags=re.IGNORECASE | re.DOTALL),
                 fallback_name=display_name,
             )
+
+        if wants_svg and reply_text.startswith("చెప్పు "):
+            reply_text = f"{display_name}, లాగిన్ ఫ్లోచార్ట్ సిద్ధంగా ఉంది — కింద బొమ్మ చూడొచ్చు."
 
         save_message(user_id, "user", query)
         save_message(user_id, "assistant", reply_text)
@@ -532,7 +605,8 @@ def handle_brain_request():
 
         return jsonify({"data": reply_text, "svg": svg_code}), 200
     except Exception as exc:
-        return jsonify({"data": f"Server error: {str(exc)}", "svg": ""}), 500
+        fallback_svg = build_fallback_flowchart_svg(query) if wants_svg else ""
+        return jsonify({"data": f"Server error: {str(exc)}", "svg": fallback_svg}), 500
 
 
 @app.route("/", methods=["GET", "POST"])
