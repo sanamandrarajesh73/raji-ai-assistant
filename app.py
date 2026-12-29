@@ -22,11 +22,15 @@ CRICKET_BASE_URL = "https://api.cricapi.com/v1"
 
 PREFERRED_MODELS = [
     "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
     "meta-llama/llama-4-scout-17b-16e-instruct",
-    "qwen/qwen3-32b",
-    "openai/gpt-oss-120b",
-    "openai/gpt-oss-20b",
+    "meta-llama/llama-4-maverick-17b-128e-instruct",
 ]
+
+BLOCKED_MODEL_PARTS = (
+    "whisper", "tts", "playai", "orpheus", "audio", "speech",
+    "guard", "safeguard", "embed", "moderation", "qwen3.8",
+)
 
 SVG_KEYWORDS = (
     "svg", "flowchart", "flow chart", "diagram", "draw",
@@ -113,7 +117,6 @@ def has_repetitive_garbage(text):
                 return True
         else:
             streak = 1
-    # 2-word phrase repetition check
     pairs = [" ".join(words[i:i + 2]) for i in range(len(words) - 1)]
     for i in range(1, len(pairs)):
         if pairs[i] == pairs[i - 1]:
@@ -151,10 +154,11 @@ def clean_text_for_app(text, fallback_name="రాజేష్"):
 
 
 def build_fallback_flowchart_svg(query=""):
-    title = "Login Flowchart" if "login" in (query or "").lower() else "Process Flowchart"
+    is_login = "login" in (query or "").lower()
+    title = "Login Flowchart" if is_login else "Process Flowchart"
     steps = (
         ["Start", "Enter ID & Password", "Verify Credentials", "Valid?", "Dashboard / Error"]
-        if "login" in (query or "").lower()
+        if is_login
         else ["Start", "Input Request", "Process Logic", "Validate", "Output"]
     )
     parts = [
@@ -358,33 +362,38 @@ def get_pick_stats_summary(user_id):
         return "రికార్డ్ ఇంకా ప్రారంభ దశలో ఉంది."
 
 
+def is_blocked_model(model_id):
+    low = (model_id or "").lower()
+    return any(part in low for part in BLOCKED_MODEL_PARTS)
+
+
 def get_active_groq_models():
     global _CACHED_MODELS
     if not GROQ_API_KEY:
-        return PREFERRED_MODELS
+        return list(PREFERRED_MODELS)
     with _MODELS_LOCK:
         if _CACHED_MODELS:
             return list(_CACHED_MODELS)
-        discovered = []
+        discovered = set()
         try:
             headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
             resp = requests.get(GROQ_MODELS_URL, headers=headers, timeout=15)
             if resp.status_code < 400:
                 for item in (resp.json() or {}).get("data") or []:
                     mid = str(item.get("id", "")).strip()
-                    if mid and not any(skip in mid.lower() for skip in ("whisper", "tts", "playai", "guard", "embed", "moderation")):
-                        discovered.append(mid)
+                    if mid and not is_blocked_model(mid):
+                        discovered.add(mid)
         except Exception as exc:
             print(f"[Models Discovery Warning]: {exc}")
+
         ordered = [m for m in PREFERRED_MODELS if not discovered or m in discovered]
-        for mid in discovered:
-            if mid not in ordered:
-                ordered.append(mid)
-        _CACHED_MODELS = ordered or list(PREFERRED_MODELS)
+        if not ordered:
+            ordered = list(PREFERRED_MODELS)
+        _CACHED_MODELS = ordered
         return list(_CACHED_MODELS)
 
 
-def call_groq_direct(messages, temperature=0.25, max_tokens=800, json_mode=False, fallback_name="రాజేష్"):
+def call_groq_direct(messages, temperature=0.25, max_tokens=500, json_mode=False, fallback_name="రాజేష్"):
     if not GROQ_API_KEY:
         raise RuntimeError("GROQ_API_KEY is not set in Render Environment.")
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
@@ -400,7 +409,7 @@ def call_groq_direct(messages, temperature=0.25, max_tokens=800, json_mode=False
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
         try:
-            resp = requests.post(GROQ_CHAT_URL, headers=headers, json=payload, timeout=35)
+            resp = requests.post(GROQ_CHAT_URL, headers=headers, json=payload, timeout=30)
             if resp.status_code < 400:
                 choices = (resp.json() or {}).get("choices") or []
                 if choices:
@@ -412,18 +421,18 @@ def call_groq_direct(messages, temperature=0.25, max_tokens=800, json_mode=False
                         if not has_repetitive_garbage(cleaned):
                             return cleaned
             else:
-                err_txt = resp.text[:160]
-                errors.append(f"{model}: HTTP {resp.status_code} - {err_txt}")
-                if resp.status_code == 404 or "does not exist" in err_txt.lower():
+                err_txt = resp.text[:140]
+                errors.append(f"{model}: HTTP {resp.status_code}")
+                if resp.status_code in (400, 404, 429):
                     global _CACHED_MODELS
                     with _MODELS_LOCK:
                         _CACHED_MODELS = [m for m in _CACHED_MODELS if m != model]
         except Exception as exc:
-            errors.append(f"{model}: {str(exc)[:150]}")
+            errors.append(f"{model}: {str(exc)[:100]}")
     raise RuntimeError(" | ".join(errors[-2:]) if errors else "Groq API failed.")
 
 
-def get_short_term_history(user_id, limit=6):
+def get_short_term_history(user_id, limit=4):
     try:
         with DB_LOCK:
             conn = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -453,12 +462,12 @@ def save_message(user_id, role, content, mood="neutral"):
         print(f"[Save Message Warning]: {exc}")
 
 
-def get_relevant_memories(user_id, query="", limit=8):
+def get_relevant_memories(user_id, query="", limit=6):
     try:
         with DB_LOCK:
             conn = sqlite3.connect(DB_PATH, check_same_thread=False)
             cur = conn.cursor()
-            cur.execute("SELECT category, fact FROM user_memories WHERE user_id = ? ORDER BY id DESC LIMIT 30", (user_id,))
+            cur.execute("SELECT category, fact FROM user_memories WHERE user_id = ? ORDER BY id DESC LIMIT 20", (user_id,))
             rows = cur.fetchall()
             conn.close()
         if not rows:
@@ -509,7 +518,7 @@ def background_extract_facts(user_id, user_text, assistant_reply, fallback_name=
                 {"role": "user", "content": f"User: {user_text}\nAssistant: {assistant_reply}"},
             ],
             temperature=0.1,
-            max_tokens=180,
+            max_tokens=150,
             json_mode=True,
             fallback_name=fallback_name,
         )
@@ -561,22 +570,22 @@ def handle_brain_request():
     system_prompt = (
         f"You are PHOENIX / NEXORA AI created by Rajesh. Address the user as {display_name}. "
         "Reply in natural, concise Telugu (or English if asked). Never repeat words or phrases. "
-        'Return STRICT JSON with exactly two keys: {"data": "plain text answer", "svg": ""}. '
-        'If SVG is requested, put a valid standalone <svg xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)" viewBox="0 0 600 520">...</svg> '
-        'with simple English labels inside "svg" and NO markdown fences. Otherwise "svg" MUST be "".'
+        'Return STRICT JSON with two keys: {"data": "plain text answer", "svg": ""}. '
+        'If SVG is requested, put a compact valid <svg xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)" viewBox="0 0 600 520">...</svg> '
+        'with short English labels inside "svg" and NO markdown fences. Otherwise "svg" MUST be "".'
     )
 
     messages = [{"role": "system", "content": system_prompt}]
     if extra_context:
         messages.append({"role": "system", "content": "\n".join(extra_context)})
-    messages.extend(get_short_term_history(user_id, limit=4))
+    messages.extend(get_short_term_history(user_id, limit=3))
     messages.append({"role": "user", "content": query})
 
     try:
         raw_json = call_groq_direct(
             messages,
             temperature=0.2,
-            max_tokens=1600 if wants_svg else 700,
+            max_tokens=700 if wants_svg else 350,
             json_mode=True,
             fallback_name=display_name,
         )
@@ -593,7 +602,7 @@ def handle_brain_request():
             )
 
         if wants_svg and reply_text.startswith("చెప్పు "):
-            reply_text = f"{display_name}, లాగిన్ ఫ్లోచార్ట్ సిద్ధంగా ఉంది — కింద బొమ్మ చూడొచ్చు."
+            reply_text = f"{display_name}, ఫ్లోచార్ట్ సిద్ధంగా ఉంది — కింద బొమ్మ చూడొచ్చు."
 
         save_message(user_id, "user", query)
         save_message(user_id, "assistant", reply_text)
@@ -604,9 +613,14 @@ def handle_brain_request():
         ).start()
 
         return jsonify({"data": reply_text, "svg": svg_code}), 200
-    except Exception as exc:
+    except Exception:
+        fallback_text = (
+            f"{display_name}, ఫ్లోచార్ట్ సిద్ధంగా ఉంది."
+            if wants_svg
+            else f"చెప్పు {display_name}, ఇప్పుడు సర్వర్ బిజీగా ఉంది — ఒక్కసారి మళ్ళీ పంపి చూడు."
+        )
         fallback_svg = build_fallback_flowchart_svg(query) if wants_svg else ""
-        return jsonify({"data": f"Server error: {str(exc)}", "svg": fallback_svg}), 500
+        return jsonify({"data": fallback_text, "svg": fallback_svg}), 200
 
 
 @app.route("/", methods=["GET", "POST"])
