@@ -6,10 +6,15 @@ import sqlite3
 import threading
 from datetime import datetime, timezone
 import requests
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, Response
 from flask_cors import CORS
 
 app = Flask(__name__)
+app.config["JSON_AS_ASCII"] = False
+try:
+    app.json.ensure_ascii = False
+except Exception:
+    pass
 CORS(app)
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
@@ -50,6 +55,11 @@ _CRICKET_LOCK = threading.Lock()
 
 TELUGU_START = chr(0x0C00)
 TELUGU_END = chr(0x0C7F)
+
+
+def json_utf8(payload, status=200):
+    body = json.dumps(payload, ensure_ascii=False)
+    return Response(body, status=status, mimetype="application/json; charset=utf-8")
 
 
 def init_db():
@@ -126,11 +136,30 @@ def has_repetitive_garbage(text):
     return False
 
 
+def unwrap_nested_data(val, depth=0):
+    if depth > 3 or val is None:
+        return ""
+    if isinstance(val, dict):
+        if "data" in val:
+            return unwrap_nested_data(val["data"], depth + 1)
+        return json.dumps(val, ensure_ascii=False)
+    s = str(val).strip()
+    if s.startswith("{") and '"data"' in s:
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict) and "data" in obj:
+                return unwrap_nested_data(obj["data"], depth + 1)
+        except Exception:
+            pass
+    return s
+
+
 def clean_text_for_app(text, fallback_name="రాజేష్"):
     default_msg = f"చెప్పు {fallback_name}, రెడీగా ఉన్నా. ఇప్పుడు ఏ మ్యాచ్ లేదా విషయం మాట్లాడుదాం?"
-    if not text:
+    unwrapped = unwrap_nested_data(text)
+    if not unwrapped:
         return default_msg
-    s = str(text)
+    s = str(unwrapped)
     s = s.replace("\\r\\n", " ").replace("\\n", " ").replace("\\r", " ").replace("\\t", " ")
     s = s.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ")
     s = re.sub(r"\*\*(.*?)\*\*", r"\1", s)
@@ -156,13 +185,20 @@ def clean_text_for_app(text, fallback_name="రాజేష్"):
 
 
 def build_fallback_flowchart_svg(query=""):
-    is_login = "login" in (query or "").lower()
-    title = "Login Flowchart" if is_login else "Process Flowchart"
-    steps = (
-        ["Start", "Enter ID & Password", "Verify Credentials", "Valid?", "Dashboard / Error"]
-        if is_login
-        else ["Start", "Input Request", "Process Logic", "Validate", "Output"]
-    )
+    q_low = (query or "").lower()
+    if "login" in q_low:
+        title = "Login Flowchart"
+        steps = ["Start", "Enter ID & Password", "Verify Credentials", "Valid?", "Dashboard / Error"]
+    elif "password" in q_low or "reset" in q_low:
+        title = "Password Reset Flowchart"
+        steps = ["Start", "Click Forgot Password", "Verify OTP / Email", "Set New Password", "Login Success"]
+    elif "upi" in q_low:
+        title = "UPI Payment Flow"
+        steps = ["Start", "Scan QR / Enter ID", "Enter Amount & PIN", "NPCI Verification", "Success / Retry"]
+    else:
+        title = "Process Flowchart"
+        steps = ["Start", "Input Request", "Process Logic", "Validate", "Output"]
+
     parts = [
         '<svg xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)" viewBox="0 0 600 520" width="100%">',
         '<rect width="600" height="520" fill="#0f172a" rx="12"/>',
@@ -195,9 +231,18 @@ def extract_svg(raw_svg, query="", use_fallback=False):
     if raw_svg:
         cleaned = re.sub(r"```(?:svg|xml|html)?", "", str(raw_svg), flags=re.IGNORECASE)
         cleaned = cleaned.replace("```", "").strip()
+        cleaned = re.sub(r"<!--.*?-->", "", cleaned, flags=re.DOTALL)
+        cleaned = re.sub(r"\s+", " ", cleaned)
         match = re.search(r"<svg\b[^>]*>.*?</svg>", cleaned, flags=re.IGNORECASE | re.DOTALL)
         if match:
             svg_out = match.group(0).strip()
+            svg_out = re.sub(
+                r'xmlns="\[http://www\.w3\.org/2000/svg\]\([^)]*\)"',
+                'xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)"',
+                svg_out,
+            )
+            if 'xmlns=' not in svg_out:
+                svg_out = svg_out.replace("<svg", '<svg xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)"', 1)
             if "<svg" in svg_out.lower() and "</svg>" in svg_out.lower() and len(svg_out) > 40:
                 return svg_out
     return build_fallback_flowchart_svg(query) if use_fallback else ""
@@ -568,7 +613,7 @@ def handle_brain_request():
     ).strip() or "rajesh_default"
 
     if not query:
-        return jsonify({"data": "ప్రశ్న ఖాళీగా ఉంది రాజేష్.", "svg": ""}), 400
+        return json_utf8({"data": "ప్రశ్న ఖాళీగా ఉంది రాజేష్.", "svg": ""}, status=400)
 
     maybe_extract_name_from_text(user_id, query)
     display_name = get_user_display_name(user_id)
@@ -630,33 +675,33 @@ def handle_brain_request():
             daemon=True,
         ).start()
 
-        return jsonify({"data": reply_text, "svg": svg_code}), 200
+        return json_utf8({"data": reply_text, "svg": svg_code}, status=200)
     except Exception as exc:
         err_msg = str(exc)[:180]
         fallback_svg = build_fallback_flowchart_svg(query) if wants_svg else ""
-        return jsonify({"data": f"Groq error: {err_msg}", "svg": fallback_svg}), 200
+        return json_utf8({"data": f"Groq error: {err_msg}", "svg": fallback_svg}, status=200)
 
 
 @app.route("/", methods=["GET", "POST"])
 def home():
     if request.method == "POST":
         return handle_brain_request()
-    return jsonify({
+    return json_utf8({
         "status": "live",
         "app": "PHOENIX AI Brain",
         "groq_key_set": bool(GROQ_API_KEY),
         "cricket_key_set": bool(CRICKET_API_KEY),
-    }), 200
+    }, status=200)
 
 
 @app.route("/health", methods=["GET"])
 def health():
-    return jsonify({
+    return json_utf8({
         "status": "ok",
         "groq_key_set": bool(GROQ_API_KEY),
         "cricket_key_set": bool(CRICKET_API_KEY),
         "models": get_active_groq_models()[:3],
-    }), 200
+    }, status=200)
 
 
 @app.route("/run", methods=["GET", "POST"])
