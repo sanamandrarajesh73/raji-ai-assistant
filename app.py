@@ -6,7 +6,7 @@ import sqlite3
 import threading
 from datetime import datetime, timezone
 import requests
-from flask import Flask, request, jsonify, Response
+from flask import Flask, request, Response
 from flask_cors import CORS
 
 app = Flask(__name__)
@@ -16,6 +16,8 @@ try:
 except Exception:
     pass
 CORS(app)
+
+SVG_NS = "http://www.w3.org/2000/svg"
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
@@ -200,7 +202,7 @@ def build_fallback_flowchart_svg(query=""):
         steps = ["Start", "Input Request", "Process Logic", "Validate", "Output"]
 
     parts = [
-        '<svg xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)" viewBox="0 0 600 520" width="100%">',
+        f'<svg xmlns="{SVG_NS}" viewBox="0 0 600 520" width="100%">',
         '<rect width="600" height="520" fill="#0f172a" rx="12"/>',
         f'<text x="300" y="38" fill="#f43f5e" font-size="22" font-family="Arial, sans-serif" text-anchor="middle" font-weight="bold">{title}</text>',
     ]
@@ -236,13 +238,10 @@ def extract_svg(raw_svg, query="", use_fallback=False):
         match = re.search(r"<svg\b[^>]*>.*?</svg>", cleaned, flags=re.IGNORECASE | re.DOTALL)
         if match:
             svg_out = match.group(0).strip()
-            svg_out = re.sub(
-                r'xmlns="\[http://www\.w3\.org/2000/svg\]\([^)]*\)"',
-                'xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)"',
-                svg_out,
-            )
-            if 'xmlns=' not in svg_out:
-                svg_out = svg_out.replace("<svg", '<svg xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)"', 1)
+            svg_out = re.sub(r'xmlns="[^"]*w3\.org/2000/svg[^"]*"', f'xmlns="{SVG_NS}"', svg_out)
+            svg_out = re.sub(r"\[[^\]]*w3\.org/2000/svg[^\]]*\]\([^)]*\)", SVG_NS, svg_out)
+            if "xmlns=" not in svg_out:
+                svg_out = svg_out.replace("<svg", f'<svg xmlns="{SVG_NS}"', 1)
             if "<svg" in svg_out.lower() and "</svg>" in svg_out.lower() and len(svg_out) > 40:
                 return svg_out
     return build_fallback_flowchart_svg(query) if use_fallback else ""
@@ -634,7 +633,7 @@ def handle_brain_request():
         f"You are PHOENIX / NEXORA AI created by Rajesh. Address the user as {display_name}. "
         "Reply in natural, concise Telugu (or English if asked). Never repeat words or phrases. "
         'Return STRICT JSON with two keys: {"data": "plain text answer", "svg": ""}. '
-        'If SVG is requested, put a compact valid <svg xmlns="[http://www.w3.org/2000/svg](http://www.w3.org/2000/svg)" viewBox="0 0 600 520">...</svg> '
+        f'If SVG is requested, put a compact valid <svg xmlns="{SVG_NS}" viewBox="0 0 600 520">...</svg> '
         'with short English labels inside "svg" and NO markdown fences. Otherwise "svg" MUST be "".'
     )
 
