@@ -43,7 +43,7 @@ BLOCKED_MODEL_PARTS = (
 
 SVG_KEYWORDS = (
     "svg", "flowchart", "flow chart", "diagram", "draw",
-    "architecture", "chart", "mindmap", "cycle", "map",
+    "architecture", "chart", "mindmap", "cycle", "sitemap",
     "బొమ్మ", "ఫ్లోచార్ట్", "డయాగ్రామ్", "చిత్రం",
 )
 
@@ -178,6 +178,9 @@ def clean_text_for_app(text, fallback_name="రాజేష్"):
         "నెరవేర్చలేను",
         "i cannot fulfill that request",
         "i can't fulfill that request",
+        "unable to directly create visual content",
+        "text-based model",
+        "cannot create visual",
     ]
     if any(cue in s.lower() for cue in refusal_cues):
         return (
@@ -634,7 +637,8 @@ def handle_brain_request():
         "Reply in natural, concise Telugu (or English if asked). Never repeat words or phrases. "
         'Return STRICT JSON with two keys: {"data": "plain text answer", "svg": ""}. '
         f'If SVG is requested, put a compact valid <svg xmlns="{SVG_NS}" viewBox="0 0 600 520">...</svg> '
-        'with short English labels inside "svg" and NO markdown fences. Otherwise "svg" MUST be "".'
+        'with short English labels inside "svg" and NO markdown fences. Otherwise "svg" MUST be "". '
+        "Never mention being text-based or unable to draw."
     )
 
     messages = [{"role": "system", "content": system_prompt}]
@@ -663,7 +667,9 @@ def handle_brain_request():
                 fallback_name=display_name,
             )
 
-        if wants_svg and reply_text.startswith("చెప్పు "):
+        if wants_svg and not svg_code:
+            svg_code = build_fallback_flowchart_svg(query)
+        if wants_svg:
             reply_text = f"{display_name}, ఫ్లోచార్ట్ సిద్ధంగా ఉంది — కింద బొమ్మ చూడొచ్చు."
 
         save_message(user_id, "user", query)
@@ -719,3 +725,4 @@ def chat_routes():
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
     app.run(host="0.0.0.0", port=port)
+   
