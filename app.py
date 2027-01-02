@@ -27,6 +27,8 @@ GROQ_MODELS_URL = f"{GROQ_BASE_URL}/models"
 CRICKET_API_KEY = os.environ.get("CRICKET_API_KEY", "").strip()
 CRICKET_BASE_URL = "https://api.cricapi.com/v1"
 
+VIRTUAL_UNIT_RS = 1000
+
 PREFERRED_MODELS = [
     "llama-3.3-70b-versatile",
     "llama-3.1-8b-instant",
@@ -183,9 +185,7 @@ def clean_text_for_app(text, fallback_name="రాజేష్"):
         "cannot create visual",
     ]
     if any(cue in s.lower() for cue in refusal_cues):
-        return (
-            f"చెప్పు {fallback_name}, డైరెక్ట్ ఫైల్ పంపలేను కానీ నీకు సింపుల్‌గా, సూటిగా పనికొచ్చే పిక్/అప్‌డేట్ ఇస్తా."
-        )
+        return f"చెప్పు {fallback_name}, డైరెక్ట్ ఫైల్ పంపలేను కానీ నీకు సింపుల్‌గా, సూటిగా పనికొచ్చే పిక్/అప్‌డేట్ ఇస్తా."
     return s
 
 
@@ -205,29 +205,29 @@ def build_fallback_flowchart_svg(query=""):
         steps = ["Start", "Input Request", "Process Logic", "Validate", "Output"]
 
     parts = [
-        f'<svg xmlns="{SVG_NS}" viewBox="0 0 600 520" width="100%">',
-        '<rect width="600" height="520" fill="#0f172a" rx="12"/>',
-        f'<text x="300" y="38" fill="#f43f5e" font-size="22" font-family="Arial, sans-serif" text-anchor="middle" font-weight="bold">{title}</text>',
+        f'<svg xmlns="{SVG_NS}" viewBox="0 0 420 500" width="100%">',
+        '<rect width="420" height="500" fill="#0f172a" rx="14"/>',
+        f'<text x="210" y="38" fill="#f43f5e" font-size="20" font-family="Arial, sans-serif" text-anchor="middle" font-weight="bold">{title}</text>',
     ]
-    y = 70
+    y = 66
     for idx, label in enumerate(steps):
         fill = "#1e293b" if idx != 3 else "#312e81"
         stroke = "#38bdf8" if idx != 3 else "#f59e0b"
         parts.append(
-            f'<rect x="140" y="{y}" width="320" height="52" rx="10" fill="{fill}" stroke="{stroke}" stroke-width="2"/>'
+            f'<rect x="55" y="{y}" width="310" height="48" rx="10" fill="{fill}" stroke="{stroke}" stroke-width="2"/>'
         )
         parts.append(
-            f'<text x="300" y="{y + 32}" fill="#f8fafc" font-size="16" font-family="Arial, sans-serif" text-anchor="middle">{label}</text>'
+            f'<text x="210" y="{y + 30}" fill="#f8fafc" font-size="15" font-family="Arial, sans-serif" text-anchor="middle">{label}</text>'
         )
         if idx < len(steps) - 1:
-            y_next = y + 84
+            y_next = y + 80
             parts.append(
-                f'<line x1="300" y1="{y + 52}" x2="300" y2="{y_next}" stroke="#94a3b8" stroke-width="2.5"/>'
+                f'<line x1="210" y1="{y + 48}" x2="210" y2="{y_next}" stroke="#94a3b8" stroke-width="2.5"/>'
             )
             parts.append(
-                f'<polygon points="293,{y_next - 8} 307,{y_next - 8} 300,{y_next + 2}" fill="#94a3b8"/>'
+                f'<polygon points="203,{y_next - 8} 217,{y_next - 8} 210,{y_next + 2}" fill="#94a3b8"/>'
             )
-        y += 84
+        y += 80
     parts.append("</svg>")
     return "".join(parts)
 
@@ -319,8 +319,8 @@ def is_cricket_pick_query(text):
     q_low = text.lower()
     cues = [
         "క్రికెట్", "మ్యాచ్", "టీమ్", "గెలుస్తుంది", "గెలిచే", "పిక్", "t20",
-        "odi", "50 ఓవర్", "ipl", "ఐపీఎల్", "cricket", "match", "team",
-        "win", "vs", "pick", "score", "లైవ్", "స్కోర్", "ఈరోజు"
+        "odi", "50 ఓవర్", "ipl", "ఐపీఎల్", "bpl", "women", "cricket", "match",
+        "team", "win", "vs", "pick", "score", "లైవ్", "స్కోర్", "ఈరోజు"
     ]
     return any(c in text or c in q_low for c in cues)
 
@@ -357,7 +357,8 @@ def fetch_today_five_matches(query="", ttl_seconds=60):
         matches = payload.get("data") or []
         if not matches:
             return ""
-        t20_list, odi_list, other_list = [], [], []
+
+        priority, t20_list, odi_list, other_list = [], [], [], []
         for m in matches:
             name = str(m.get("name") or "").strip()
             status = str(m.get("status") or "").strip()
@@ -368,16 +369,24 @@ def fetch_today_five_matches(query="", ttl_seconds=60):
                 for sc in scores[:4] if sc.get("r") is not None
             ]
             entry = f"{name} [{mtype or 'MATCH'}] -> {status}" + (f" | {' ; '.join(score_parts)}" if score_parts else "")
-            if "T20" in mtype:
+            low_name = name.lower()
+            if any(k in low_name for k in ("ipl", "bpl", "women")):
+                priority.append(entry)
+            elif "T20" in mtype:
                 t20_list.append(entry)
             elif "ODI" in mtype:
                 odi_list.append(entry)
             else:
                 other_list.append(entry)
-        selected = t20_list[:3] + odi_list[:2]
-        if len(selected) < 5:
-            leftovers = [x for x in (t20_list[3:] + odi_list[2:] + other_list) if x not in selected]
-            selected.extend(leftovers[: 5 - len(selected)])
+
+        selected = priority[:5]
+        for pool in (t20_list, odi_list, other_list):
+            for item in pool:
+                if len(selected) >= 5:
+                    break
+                if item not in selected:
+                    selected.append(item)
+
         summary = " || ".join(selected[:5])
         with _CRICKET_LOCK:
             _CRICKET_CACHE["ts"] = now_ts
@@ -388,6 +397,49 @@ def fetch_today_five_matches(query="", ttl_seconds=60):
         return ""
 
 
+def log_match_pick(user_id, match_title, picked_team, format_type="T20"):
+    now_dt = datetime.now(timezone.utc)
+    match_date = now_dt.strftime("%Y-%m-%d")
+    created_at = now_dt.isoformat()
+    try:
+        with DB_LOCK:
+            conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+            cur = conn.cursor()
+            cur.execute(
+                """
+                INSERT INTO match_picks (user_id, match_date, format_type, match_title, picked_team, outcome, created_at)
+                VALUES (?, ?, ?, ?, ?, 'PENDING', ?)
+                """,
+                (user_id, match_date, format_type, match_title, picked_team, created_at),
+            )
+            pick_id = cur.lastrowid
+            conn.commit()
+            conn.close()
+        return pick_id
+    except Exception:
+        return None
+
+
+def settle_match_pick(user_id, pick_id, outcome):
+    outcome_clean = str(outcome or "").upper().strip()
+    if outcome_clean not in ("WON", "LOST", "PENDING"):
+        return False
+    try:
+        with DB_LOCK:
+            conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+            cur = conn.cursor()
+            cur.execute(
+                "UPDATE match_picks SET outcome = ? WHERE user_id = ? AND id = ?",
+                (outcome_clean, user_id, int(pick_id)),
+            )
+            updated = cur.rowcount
+            conn.commit()
+            conn.close()
+        return updated > 0
+    except Exception:
+        return False
+
+
 def get_pick_stats_summary(user_id):
     try:
         with DB_LOCK:
@@ -396,7 +448,7 @@ def get_pick_stats_summary(user_id):
             cur.execute("SELECT outcome, COUNT(*) FROM match_picks WHERE user_id = ? GROUP BY outcome", (user_id,))
             rows = cur.fetchall()
             cur.execute(
-                "SELECT match_date, format_type, match_title, picked_team, outcome FROM match_picks WHERE user_id = ? ORDER BY id DESC LIMIT 15",
+                "SELECT id, match_date, format_type, match_title, picked_team, outcome FROM match_picks WHERE user_id = ? ORDER BY id DESC LIMIT 10",
                 (user_id,),
             )
             recent = cur.fetchall()
@@ -405,10 +457,32 @@ def get_pick_stats_summary(user_id):
         for outcome, cnt in rows:
             key = str(outcome or "PENDING").upper()
             counts[key] = counts.get(key, 0) + int(cnt or 0)
-        recent_txt = "; ".join(f"{r[1]}: {r[2]} -> పిక్ {r[3]} ({r[4]})" for r in recent) if recent else "ఇంకా పిక్స్ నమోదు కాలేదు"
-        return f"రికార్డ్: మొత్తం {sum(counts.values())}, గెలిచినవి {counts['WON']}, ఓడినవి {counts['LOST']}, పెండింగ్ {counts['PENDING']}. తాజావి: {recent_txt}"
+        settled = counts["WON"] + counts["LOST"]
+        net_units = (counts["WON"] - counts["LOST"]) * VIRTUAL_UNIT_RS
+        win_rate = round((counts["WON"] / settled) * 100, 1) if settled > 0 else 0.0
+        recent_txt = (
+            "; ".join(f"#{r[0]} {r[2]}: {r[3]} -> {r[4]} ({r[5]})" for r in recent)
+            if recent else "ఇంకా పిక్స్ నమోదు కాలేదు"
+        )
+        return (
+            f"రికార్డ్: మొత్తం {sum(counts.values())}, WON {counts['WON']}, LOST {counts['LOST']}, "
+            f"PENDING {counts['PENDING']}, Win% {win_rate}%, Virtual Net (₹{VIRTUAL_UNIT_RS}/unit): ₹{net_units}. "
+            f"తాజావి: {recent_txt}"
+        )
     except Exception:
         return "రికార్డ్ ఇంకా ప్రారంభ దశలో ఉంది."
+
+
+def format_cricket_brief(matches_txt, display_name="రాజేష్"):
+    if not matches_txt:
+        return (
+            f"{display_name}, ప్రస్తుతం CricAPI లో లైవ్ IPL/BPL/Women's లేదా ఇతర మ్యాచ్ డేటా రాలేదు. "
+            "Render లో CRICKET_API_KEY సెట్ అయి ఉందో లేదో చెక్ చెయ్."
+        )
+    return (
+        f"{display_name}, లైవ్ మ్యాచ్‌ల ఆధారంగా నా పర్సనల్ ట్రాకింగ్ నోట్: {matches_txt} | "
+        f"గమనిక: 80-90% గ్యారంటీ అని కచ్చితంగా చెప్పలేను; నీ సొంత రికార్డ్ కోసం ₹{VIRTUAL_UNIT_RS} వర్చువల్ యూనిట్‌గా మాత్రమే ట్రాక్ చేస్తున్నా."
+    )
 
 
 def is_blocked_model(model_id):
@@ -621,24 +695,31 @@ def handle_brain_request():
     display_name = get_user_display_name(user_id)
     wants_svg = wants_svg_query(query)
 
+    if is_pick_stats_query(query):
+        reply_text = f"{display_name}, {get_pick_stats_summary(user_id)}"
+        save_message(user_id, "user", query)
+        save_message(user_id, "assistant", reply_text)
+        return json_utf8({"data": reply_text, "svg": ""}, status=200)
+
+    if is_cricket_pick_query(query):
+        matches_txt = fetch_today_five_matches(query)
+        reply_text = format_cricket_brief(matches_txt, display_name=display_name)
+        save_message(user_id, "user", query)
+        save_message(user_id, "assistant", reply_text)
+        return json_utf8({"data": reply_text, "svg": ""}, status=200)
+
     extra_context = []
     memories = get_relevant_memories(user_id, query=query)
     if memories:
         extra_context.append("User memories: " + " | ".join(memories))
-    if is_pick_stats_query(query):
-        extra_context.append(get_pick_stats_summary(user_id))
-    elif is_cricket_pick_query(query):
-        matches_txt = fetch_today_five_matches(query)
-        if matches_txt:
-            extra_context.append("Live cricket matches: " + matches_txt)
 
     system_prompt = (
-        f"You are PHOENIX / NEXORA AI created by Rajesh. Address the user as {display_name}. "
+        f"You are PHOENIX AI created by Rajesh. Address the user as {display_name}. "
         "Reply in natural, concise Telugu (or English if asked). Never repeat words or phrases. "
+        "Never mention OpenAI or cutoff dates or being text-based or unable to draw. "
         'Return STRICT JSON with two keys: {"data": "plain text answer", "svg": ""}. '
-        f'If SVG is requested, put a compact valid <svg xmlns="{SVG_NS}" viewBox="0 0 600 520">...</svg> '
-        'with short English labels inside "svg" and NO markdown fences. Otherwise "svg" MUST be "". '
-        "Never mention being text-based or unable to draw."
+        f'If SVG is requested, put a compact valid <svg xmlns="{SVG_NS}" viewBox="0 0 420 500">...</svg> '
+        'with short English labels inside "svg" and NO markdown fences. Otherwise "svg" MUST be "".'
     )
 
     messages = [{"role": "system", "content": system_prompt}]
@@ -667,10 +748,12 @@ def handle_brain_request():
                 fallback_name=display_name,
             )
 
-        if wants_svg and not svg_code:
-            svg_code = build_fallback_flowchart_svg(query)
         if wants_svg:
-            reply_text = f"{display_name}, ఫ్లోచార్ట్ సిద్ధంగా ఉంది — కింద బొమ్మ చూడొచ్చు."
+            if svg_code:
+                reply_text = f"{display_name}, ఫ్లోచార్ట్ సిద్ధంగా ఉంది — కింద బొమ్మ చూడొచ్చు."
+            else:
+                svg_code = build_fallback_flowchart_svg(query)
+                reply_text = f"{display_name}, ఫ్లోచార్ట్ సిద్ధంగా ఉంది — కింద బొమ్మ చూడొచ్చు."
 
         save_message(user_id, "user", query)
         save_message(user_id, "assistant", reply_text)
@@ -709,6 +792,37 @@ def health():
     }, status=200)
 
 
+@app.route("/picks/log", methods=["POST"])
+def picks_log_route():
+    data = request.get_json(silent=True) or {}
+    user_id = str(data.get("user_id") or "rajesh_default").strip()
+    match_title = str(data.get("match_title") or "").strip()
+    picked_team = str(data.get("picked_team") or "").strip()
+    format_type = str(data.get("format_type") or "T20").strip().upper()
+    if not match_title or not picked_team:
+        return json_utf8({"ok": False, "error": "match_title and picked_team required"}, status=400)
+    pick_id = log_match_pick(user_id, match_title, picked_team, format_type=format_type)
+    return json_utf8({"ok": bool(pick_id), "id": pick_id}, status=200 if pick_id else 500)
+
+
+@app.route("/picks/settle", methods=["POST"])
+def picks_settle_route():
+    data = request.get_json(silent=True) or {}
+    user_id = str(data.get("user_id") or "rajesh_default").strip()
+    pick_id = data.get("id")
+    outcome = data.get("outcome")
+    if not pick_id or not outcome:
+        return json_utf8({"ok": False, "error": "id and outcome required"}, status=400)
+    ok = settle_match_pick(user_id, pick_id, outcome)
+    return json_utf8({"ok": ok}, status=200 if ok else 400)
+
+
+@app.route("/picks/stats", methods=["GET"])
+def picks_stats_route():
+    user_id = str(request.args.get("user_id") or "rajesh_default").strip()
+    return json_utf8({"ok": True, "summary": get_pick_stats_summary(user_id)}, status=200)
+
+
 @app.route("/run", methods=["GET", "POST"])
 @app.route("/chat", methods=["GET", "POST"])
 @app.route("/ask", methods=["GET", "POST"])
@@ -725,4 +839,3 @@ def chat_routes():
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
     app.run(host="0.0.0.0", port=port)
-   
